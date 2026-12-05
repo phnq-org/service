@@ -82,6 +82,9 @@ interface FruitApi {
     getVeggies(): Promise<string[]>;
     _noAccess(): Promise<string>;
     getApiVersion(): Promise<"v1" | "v2">;
+    setLangs(langs: string[]): Promise<void>;
+    getLangs(): Promise<string[] | undefined>;
+    slowNoop(): Promise<void>;
   };
 }
 
@@ -129,6 +132,22 @@ const getApiVersion: Handler<FruitApi, "getApiVersion"> = async () => {
   return path === "/v2" ? "v2" : "v1";
 };
 
+let slowNoopStarted: (() => void) | undefined;
+let releaseSlowNoop: (() => void) | undefined;
+
+const setLangs: Handler<FruitApi, "setLangs"> = async (langs) => {
+  Context.current.setSession("langs", langs);
+};
+
+const getLangs: Handler<FruitApi, "getLangs"> = async () => Context.current.get("langs");
+
+const slowNoop: Handler<FruitApi, "slowNoop"> = async () => {
+  slowNoopStarted?.();
+  await new Promise<void>((resolve) => {
+    releaseSlowNoop = resolve;
+  });
+};
+
 const fruitService = new Service<FruitApi>("fruitWs", {
   handlers: {
     getKinds,
@@ -138,6 +157,9 @@ const fruitService = new Service<FruitApi>("fruitWs", {
     getVeggies,
     _noAccess,
     getApiVersion,
+    setLangs,
+    getLangs,
+    slowNoop,
   },
 });
 
@@ -291,6 +313,30 @@ describe("ApiService", () => {
   it("Correctly identifies the connection path", async () => {
     expect(await fruitWsClient.getApiVersion()).toBe("v1");
     expect(await fruitWsClientV2.getApiVersion()).toBe("v2");
+  });
+
+  it("persists session changes made by a request to the connection", async () => {
+    await fruitWsClient.setLangs(["fr"]);
+    expect(await fruitWsClient.getLangs()).toEqual(["fr"]);
+  });
+
+  it("does not let a concurrent request that left a session key alone overwrite a newer value", async () => {
+    await fruitWsClient.setLangs(["en"]);
+
+    // Start a request that snapshots langs=["en"] and stays in flight.
+    const started = new Promise<void>((resolve) => {
+      slowNoopStarted = resolve;
+    });
+    const slow = fruitWsClient.slowNoop();
+    await started;
+
+    // While it is in flight, another request changes the session.
+    await fruitWsClient.setLangs(["de"]);
+
+    releaseSlowNoop?.();
+    await slow;
+
+    expect(await fruitWsClient.getLangs()).toEqual(["de"]);
   });
 
   const hasEnded = (events: ConversationEvent[], method: string) =>
