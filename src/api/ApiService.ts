@@ -276,6 +276,7 @@ class ApiService extends Service<NotifyApi> {
     };
 
     const sessionContext = conn.attributes;
+    const sessionSnapshot = snapshotSession(sessionContext);
 
     const serviceClient = ServiceClient.get<{
       domain: typeof domain;
@@ -304,18 +305,14 @@ class ApiService extends Service<NotifyApi> {
               for await (const payload of response as AsyncIterableIterator<unknown>) {
                 yield { payload: transformResponsePayload(payload, requestMessage), stats: 0 };
               }
-              for (const [k, v] of Object.entries(Context.current.sessionContext)) {
-                conn.setAttribute(k as keyof SessionContext, v);
-              }
+              writeBackSession(conn, sessionSnapshot, Context.current.sessionContext);
             } finally {
               Context.exit();
               await dispatchContextEvent("api:conversation:end", { id, domain, method });
             }
           })();
         } else {
-          for (const [k, v] of Object.entries(Context.current.sessionContext)) {
-            conn.setAttribute(k as keyof SessionContext, v);
-          }
+          writeBackSession(conn, sessionSnapshot, Context.current.sessionContext);
           await dispatchContextEvent("api:conversation:end", { id, domain, method });
           return { payload: transformResponsePayload(response, requestMessage), stats: 0 };
         }
@@ -329,6 +326,29 @@ class ApiService extends Service<NotifyApi> {
 }
 
 export default ApiService;
+
+const serializeValue = (v: unknown) => JSON.stringify(v) ?? "undefined";
+
+const snapshotSession = (session: SessionContext): Map<string, string> =>
+  new Map(Object.entries(session).map(([k, v]) => [k, serializeValue(v)]));
+
+/**
+ * Write session values back to the connection, but only the ones this request actually changed.
+ * Requests run concurrently against the same connection, and each starts from a snapshot of its
+ * attributes. Writing back every key would let a request that did not touch (say) `user` clobber
+ * a newer value written by a request that finished while it was in flight.
+ */
+const writeBackSession = (
+  conn: { setAttribute(k: keyof SessionContext, v: never): void },
+  snapshot: Map<string, string>,
+  session: SessionContext,
+) => {
+  for (const [k, v] of Object.entries(session)) {
+    if (snapshot.get(k) !== serializeValue(v)) {
+      conn.setAttribute(k as keyof SessionContext, v as never);
+    }
+  }
+};
 
 const getLangs = (req: http.IncomingMessage): string[] => {
   const acceptLangHeader = req.headers["accept-language"];
